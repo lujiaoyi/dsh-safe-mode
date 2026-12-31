@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-safe-mode
+      name: 'dsh-safe-mode'
+      config: {}

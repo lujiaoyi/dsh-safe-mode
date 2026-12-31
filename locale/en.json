@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Safe Mode",
+    "description": "Watches plugin errors, isolates failing plugins, diagnoses logs, retries safe repairs, verifies recovery and quarantines persistent failures.",
+    "detail": "When a plugin logs a fatal error or fails to start, Safe Mode snapshots the error, disables the plugin, applies safe configuration resets or retries, and re-enables it only after verification. Persistent failures stay quarantined with a Markdown report. Use the safe_mode_status, safe_mode_scan and safe_mode_retry tools to inspect and recover."
+  }
+}
