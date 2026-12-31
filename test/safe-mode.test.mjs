@@ -21,6 +21,7 @@ class World {
     this.editRowCalls = 0
     this.disabledCalls = []
     this.enabledCalls = []
+    this.hmrNestedFailures = 0
     for (const plugin of plugins) this.addPlugin(plugin)
     this.loader = {
       entries: () => {
@@ -94,6 +95,10 @@ class World {
     if (enabled) this.enabledCalls.push(id)
     else this.disabledCalls.push(id)
     await Promise.resolve()
+    if (!enabled && this.hmrNestedFailures > 0) {
+      this.hmrNestedFailures -= 1
+      throw new Error('{"code":"operation-error","diagnostic":"HMR transactions cannot be nested"}')
+    }
     const entry = this.entries.get(id)
     if (!entry) return { application: 'failed', message: 'entry not found: ' + id }
     const behavior = this.behaviors.get(id) ?? {}
@@ -191,6 +196,8 @@ test('classifyError separates transient, config, import, syntax and code errors'
   assert.equal(classifyError('ConfigValidationError: invalid config at port'), 'config')
   assert.equal(classifyError('TypeError: cannot get property "uiSession:sessionStatus" without inject'), 'code')
   assert.equal(classifyError("Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'nope' imported from /x/index.js"), 'import')
+  assert.equal(classifyError("ModuleNotFoundError: Cannot find package 'dsh-taskboard-autosync'"), 'import')
+  assert.equal(classifyError('getaddrinfo ENOTFOUND registry.npmjs.org'), 'transient')
   assert.equal(classifyError('SyntaxError: Unexpected token } in JSON at position 3'), 'syntax')
   assert.equal(classifyError('Error: Cannot read properties of undefined (reading foo)'), 'code')
   assert.equal(classifyError('something odd happened'), 'unknown')
@@ -235,6 +242,28 @@ test('fatal error log triggers isolation and retry, and resolves when the plugin
     assert.equal(engine.processing.size, 0)
     const saved = JSON.parse(fs.readFileSync(path.join(world.dir, 'state.json'), 'utf8'))
     assert.equal(saved.incidents[entry.id].status, 'resolved')
+  } finally {
+    engine.stop()
+  }
+})
+
+test('waits for a running HMR transaction before isolating a plugin', async () => {
+  const world = new World([{ name: 'hmr-race', fiber: { state: ACTIVE, _error: undefined } }])
+  const entry = world.entries.get('ext:hmr-race')
+  entry.fiber.entry = entry
+  world.hmrNestedFailures = 2
+  const engine = engineFor(world)
+  try {
+    world.emitLog({ args: ['plugin hmr-race crashed while the profile was recomposing'], fiber: new WeakRef(entry.fiber) })
+    const done = await waitFor(() => engine.state.incidents[entry.id]?.status === 'resolved', 5000)
+    assert.ok(done, JSON.stringify(engine.state))
+    const incident = engine.state.incidents[entry.id]
+    assert.equal(incident.actions[0].action, 'disable')
+    assert.equal(incident.actions[0].ok, true)
+    assert.equal(world.hmrNestedFailures, 0)
+    assert.equal(world.disabledCalls.length, 3)
+    assert.equal(entry.disabled, false)
+    assert.equal(entry.fiber.state, ACTIVE)
   } finally {
     engine.stop()
   }
