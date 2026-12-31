@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { SafeModeEngine } from '../lib/engine.js'
 import { classifyError } from '../lib/classify.js'
 import { StateStore } from '../lib/store.js'
@@ -486,6 +487,126 @@ test('ignores its own plugin, official packages by default and excluded plugins'
     assert.equal(engine.state.incidents['excluded'], undefined)
     assert.ok(world.disabledCalls.length >= 1)
     assert.ok(world.disabledCalls.every((id) => id === 'included'), JSON.stringify(world.disabledCalls))
+  } finally {
+    engine.stop()
+  }
+})
+
+test('startup reconciles a stale blocked incident whose plugin is already disabled', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-safe-mode-blocked-'))
+  const world = new World([{ id: 'locked', name: 'locked', fiber: { state: ACTIVE, _error: undefined } }])
+  const entry = world.entries.get('locked')
+  entry.disabled = true
+  const store = new StateStore(dir)
+  store.save({
+    version: 1,
+    safeMode: true,
+    updatedAt: Date.now(),
+    incidents: {
+      locked: {
+        entryId: 'locked',
+        moduleName: 'locked',
+        status: 'blocked',
+        category: 'import',
+        firstAt: Date.now() - 60000,
+        lastAt: Date.now() - 50000,
+        lastFailureAt: Date.now() - 50000,
+        lastError: 'MODULE_NOT_FOUND',
+        note: 'cannot isolate: HMR transactions cannot be nested',
+        attempts: [],
+        actions: [{ at: Date.now() - 50000, action: 'disable', ok: false }],
+        attemptsThisRound: 0,
+        rounds: 1,
+        quarantineUntil: Date.now() - 1000,
+      },
+    },
+  })
+  const engine = new SafeModeEngine(world.ctx, makeConfig(dir))
+  engine.start()
+  try {
+    const incident = engine.state.incidents.locked
+    assert.equal(incident.status, 'quarantined')
+    assert.equal(incident.note, undefined)
+    assert.ok(incident.quarantineUntil > Date.now())
+    assert.match(fs.readFileSync(engine.store.reportPath('locked'), 'utf8'), /Status: quarantined/)
+    assert.equal(new StateStore(dir).load().incidents.locked.status, 'quarantined')
+  } finally {
+    engine.stop()
+  }
+})
+
+test('escapes an inherited HMR transaction context when changing plugin state', async () => {
+  const world = new World([
+    { id: 'hmr-broken', name: 'hmr-broken', fiber: { state: FAILED, _error: new Error('broken while HMR runs') } },
+  ])
+  const entry = world.entries.get('hmr-broken')
+  entry.fiber.entry = entry
+  world.behaviors.get('hmr-broken').failOnEnable = true
+  const executing = new AsyncLocalStorage()
+  const baseGet = world.ctx.get
+  world.ctx.get = (name) => name === 'hmr' ? { executing } : baseGet(name)
+  const baseSetEnabled = world.pluginManager.setPluginEnabled
+  let nestedCalls = 0
+  world.pluginManager.setPluginEnabled = (id, enabled) => {
+    if (executing.getStore()) {
+      nestedCalls += 1
+      throw new Error('{"code":"operation-error","diagnostic":"HMR transactions cannot be nested"}')
+    }
+    return baseSetEnabled(id, enabled)
+  }
+  const engine = new SafeModeEngine(world.ctx, makeConfig(world.dir, { maxAttempts: 1 }))
+  try {
+    // Simulate the plugin being loaded by HMR: apply() (and the timers it creates) run inside runExclusive.
+    await executing.run(true, async () => {
+      engine.start()
+      engine.scanNow('manual')
+      const done = await waitFor(() => engine.state.incidents['hmr-broken']?.status === 'quarantined')
+      assert.ok(done, JSON.stringify(engine.state))
+    })
+    assert.equal(nestedCalls, 0)
+    assert.equal(entry.disabled, true)
+    assert.equal(engine.state.incidents['hmr-broken'].actions.at(-1).application, 'applied')
+  } finally {
+    engine.stop()
+  }
+})
+
+test('successful isolation during cooldown clears a stale blocked incident and refreshes its report', async () => {
+  const world = new World([{ name: 'locked', fiber: { state: ACTIVE, _error: undefined } }])
+  const entry = world.entries.get('ext:locked')
+  entry.fiber.entry = entry
+  const originalSetEnabled = world.pluginManager.setPluginEnabled
+  let rejectIsolation = true
+  world.pluginManager.setPluginEnabled = (id, enabled) => {
+    if (!enabled && rejectIsolation) {
+      rejectIsolation = false
+      throw new Error('profile is temporarily locked')
+    }
+    return originalSetEnabled(id, enabled)
+  }
+  const engine = engineFor(world, { maxAttempts: 1, cooldownMs: 3600000 })
+  try {
+    world.emitLog({ args: ['plugin locked crashed at startup'], fiber: new WeakRef(entry.fiber) })
+    const blocked = await waitFor(() => engine.state.incidents[entry.id]?.status === 'blocked')
+    assert.ok(blocked, JSON.stringify(engine.state))
+    assert.match(engine.state.incidents[entry.id].note, /profile is temporarily locked/)
+    assert.equal(entry.disabled, false)
+
+    const reportPath = engine.store.reportPath(entry.id)
+    assert.match(fs.readFileSync(reportPath, 'utf8'), /Status: blocked/)
+    await engine.requarantine(entry.id, { error: 'locked crashed again' })
+
+    const incident = engine.state.incidents[entry.id]
+    assert.equal(incident.status, 'quarantined')
+    assert.equal(incident.note, undefined)
+    assert.equal(entry.disabled, true)
+    assert.equal(incident.actions.at(-1).action, 'disable-during-cooldown')
+    assert.equal(incident.actions.at(-1).ok, true)
+    assert.ok(incident.quarantineUntil > Date.now())
+    const report = fs.readFileSync(reportPath, 'utf8')
+    assert.match(report, /Status: quarantined/)
+    assert.match(report, /- Note: n\/a/)
+    assert.doesNotMatch(report, /\u65e0\u6cd5\u9694\u79bb\u63d2\u4ef6/)
   } finally {
     engine.stop()
   }
